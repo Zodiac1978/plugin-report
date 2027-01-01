@@ -655,7 +655,7 @@ class Plugin_Report {
 				! is_string( $closed_plugin->closed_on ) ||
 				! is_string( $closed_plugin->closed_reason ) ||
 				$plugin_file !== $closed_plugin->plugin ||
-				$closed_plugin->slug !== sanitize_title( $closed_plugin->slug ) ||
+				sanitize_title( $closed_plugin->slug ) !== $closed_plugin->slug ||
 				'w.org/plugins/' . $closed_plugin->slug !== $closed_plugin->id ||
 				1 !== preg_match( '/^\d{4}-\d{2}-\d{2}$/', $closed_plugin->closed_on ) ||
 				1 !== preg_match( '/^[a-z0-9-]+$/', $closed_plugin->closed_reason ) ||
@@ -779,7 +779,7 @@ class Plugin_Report {
 				if ( ! empty( $report['repository_url'] ) ) {
 					$repository_host = wp_parse_url( $report['repository_url'], PHP_URL_HOST );
 					$repository_link = '<a href="' . esc_url( $report['repository_url'] ) . '">' . esc_html( $repository_host ) . '</a>';
-					$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . $repository_link . '</td>';
+					$html           .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . $repository_link . '</td>';
 				} else {
 					$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . esc_html__( 'External repository', 'plugin-report' ) . '</td>';
 				}
@@ -794,8 +794,8 @@ class Plugin_Report {
 					if ( isset( $report['repo_error_code'] ) && 'plugins_api_failed' === $report['repo_error_code'] ) {
 						// Plugin is not available in the wp.org repo.
 						if ( ! empty( $report['closed_info']['url'] ) ) {
-							$repo_link = '<a href="' . esc_url( $report['closed_info']['url'] ) . '">wordpress.org</a>';
-							$html .= '<td class="' . esc_attr( self::CSS_CLASS_HIGH ) . '">' . $repo_link . ', ' . esc_html__( 'plugin closed', 'plugin-report' );
+							$repo_link   = '<a href="' . esc_url( $report['closed_info']['url'] ) . '">wordpress.org</a>';
+							$html       .= '<td class="' . esc_attr( self::CSS_CLASS_HIGH ) . '">' . $repo_link . ', ' . esc_html__( 'plugin closed', 'plugin-report' );
 							$reason_text = isset( $report['closed_info']['closed_reason'] ) ? $this->get_closed_plugin_reason_text( $report['closed_info']['closed_reason'] ) : false;
 							if ( $reason_text ) {
 								/* translators: %s: Public reason why the plugin was closed on WordPress.org. */
@@ -810,13 +810,13 @@ class Plugin_Report {
 					} else {
 						// Plugin is available on wp.org.
 						$repo_link = '<a href="' . esc_url( 'https://wordpress.org/plugins/' . rawurlencode( $report['slug'] ) . '/' ) . '">wordpress.org</a>';
-						$html .= '<td class="' . esc_attr( self::CSS_CLASS_LOW ) . '">' . $repo_link . '</td>';
+						$html     .= '<td class="' . esc_attr( self::CSS_CLASS_LOW ) . '">' . $repo_link . '</td>';
 					}
 				} elseif ( $parsed_repo_url && isset( $parsed_repo_url['host'] ) ) {
 					// Update URI is a valid URL, display the host.
 					if ( ! empty( $report['repository_url'] ) ) {
 						$repository_link = '<a href="' . esc_url( $report['repository_url'] ) . '">' . esc_html( $repo_host ) . '</a>';
-						$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . $repository_link . '</td>';
+						$html           .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . $repository_link . '</td>';
 					} else {
 						$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . esc_html( $repo_host ) . '</td>';
 					}
@@ -1078,16 +1078,12 @@ class Plugin_Report {
 	private function check_core_updates() {
 		global $wp_version;
 		$update = get_preferred_from_update_core();
-		// Bail out of no valid response, or false.
-		if ( false === $update ) {
-			return $wp_version;
-		}
-		// If latest, return current version number.
-		if ( is_object( $update ) && 'latest' === $update->response ) {
+		// Use the current version if no update is available.
+		if ( false === $update || 'latest' === $update->response ) {
 			return $wp_version;
 		}
 		// Return the preferred update's version number.
-		return is_object( $update ) ? $update->version : $update['version'];
+		return $update->version;
 	}
 
 
@@ -1121,7 +1117,7 @@ class Plugin_Report {
 				if ( $plugins ) {
 					foreach ( $plugins as $plugin_path ) {
 						if ( $plugin_path === $path ) {
-							$activation_status['active']++;
+							++$activation_status['active'];
 						}
 					}
 				}
@@ -1187,7 +1183,7 @@ class Plugin_Report {
 
 			$plugins = get_plugins();
 			// Loop through the plugins, and delete the associated cache items.
-			foreach ( $data['plugins'] as $key => $value ) {
+			foreach ( $data['plugins'] as $value ) {
 				$plugin_data = isset( $plugins[ $value ] ) ? $plugins[ $value ] : array();
 				$slug        = $this->get_plugin_slug( $value, $plugin_data );
 				$this->clear_cache_item( $slug );
