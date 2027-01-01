@@ -2,9 +2,9 @@
 Contributors: roytanck, zodiac1978, pedromendonca, apermo
 Tags: plugin info, admin, plugins, multisite
 Requires at least: 4.6
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 5.6
-Stable tag: 2.2.4
+Stable tag: 2.2.5
 License: GPLv3
 
 A WordPress plugin that provides detailed information about currently installed plugins.
@@ -41,6 +41,12 @@ Special thanks go to [Tristen Forsythe Brown](http://tristen.ca/) for the [table
 
 
 == Changelog ==
+
+= 2.2.5 (2027-01-01) =
+* Linked verified WordPress.org plugins to their directory page
+* Added public closure reasons from the Plugins Update Check API 1.2 when it returns usable data
+* Added repository URLs from update metadata and common Git Updater headers to CSV exports
+* Add wp-rankings verification string: [https://wp-rankings.com/plugins/plugin-report](https://wp-rankings.com/plugins/plugin-report)
 
 = 2.2.4 (2026-08-15) =
 * Tested up to WordPress 7.1

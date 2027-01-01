@@ -83,7 +83,7 @@ jQuery(document).ready( function( $ ){
 		let counter = 0;
 		// Loop trough the table header to add the header cells.
 		$('#plugin-report-table thead tr').each(function(){
-			// Use a column counter, because we'll need to insert two extra columns.
+			// Use a column counter, because we'll need to insert three extra columns.
 			counter = 0;
 			// Loop through the header cells.
 			$(this).find('th').each(function(){
@@ -97,6 +97,10 @@ jQuery(document).ready( function( $ ){
 				if( counter == 1 ){
 					csv_data += plugin_report_vars.author_url_header + ',';
 				}
+				// If this is the third column, add the repository url column
+				if( counter == 2 ){
+					csv_data += plugin_report_vars.repo_url_header + ',';
+				}
 				counter++;
 			});
 			// End of the line.
@@ -104,14 +108,14 @@ jQuery(document).ready( function( $ ){
 		});
 		// Loop through the regular rows to get their data
 		$('#plugin-report-table tbody tr').each(function(){
-			// Use a column counter to insert the two columns.
+			// Use a column counter to insert the three columns.
 			counter = 0;
 			// Loop through all regular cells.
 			$(this).find('td').each(function(){
 				// Remove any comma's from the cell contents, then add to output.
 				csv_data += $(this).text().replace(/,/g, ".") + ',';
-				// If this is one of the first two columns, add a url column.
-				if( counter <2 ){
+				// Add a URL column after the plugin, author and repository columns.
+				if( counter < 3 ){
 					let href = '';
 					$(this).find('a').each(function(){
 						// Get the href attribute, but strip any url vars to keep it short.

@@ -22,10 +22,12 @@ class Plugin_Report {
 	const CSS_CLASS_WARN = 'pr-risk-warning';
 
 	// Other class constants.
-	const PLUGIN_VERSION        = '2.2.4';
+	const PLUGIN_VERSION        = '2.2.5';
+	const CACHE_SCHEMA_VERSION  = '3';
 	const COLS_PER_ROW          = 9;
 	const CACHE_LIFETIME        = DAY_IN_SECONDS;
 	const CACHE_LIFETIME_NOREPO = WEEK_IN_SECONDS;
+	const CLOSED_CACHE_KEY      = 'rtpr_closed_plugins';
 
 	/**
 	 * Constructor
@@ -214,7 +216,8 @@ class Plugin_Report {
 		wp_enqueue_script( 'plugin-report-tablesort-js', plugins_url( '/js/tablesort.min.js', __FILE__ ), array(), '5.7.0', true );
 		wp_enqueue_script( 'plugin-report-tablesort-number-js', plugins_url( '/js/tablesort.number.min.js', __FILE__ ), array( 'plugin-report-tablesort-js' ), '5.7.0', true );
 		wp_enqueue_script( 'plugin-report-tablesort-dotsep-js', plugins_url( '/js/tablesort.dotsep.min.js', __FILE__ ), array( 'plugin-report-tablesort-js' ), '5.7.0', true );
-		wp_enqueue_script( 'plugin-report-js', plugins_url( '/js/plugin-report.js', __FILE__ ), array( 'jquery', 'plugin-report-tablesort-js', 'plugin-report-tablesort-number-js', 'plugin-report-tablesort-dotsep-js' ), self::PLUGIN_VERSION, true );
+		$script_version = self::PLUGIN_VERSION . '.' . (string) filemtime( __DIR__ . '/js/plugin-report.js' );
+		wp_enqueue_script( 'plugin-report-js', plugins_url( '/js/plugin-report.js', __FILE__ ), array( 'jquery', 'plugin-report-tablesort-js', 'plugin-report-tablesort-number-js', 'plugin-report-tablesort-dotsep-js' ), $script_version, true );
 		// Add some variables to the page, to be used by the javascript.
 		$slugs     = $this->get_plugin_slugs();
 		$slugs_str = implode( ',', $slugs );
@@ -224,6 +227,7 @@ class Plugin_Report {
 			'export_btn'        => __( 'Export .csv file', 'plugin-report' ),
 			'plugin_url_header' => __( 'Plugin URL', 'plugin-report' ),
 			'author_url_header' => __( 'Author URL', 'plugin-report' ),
+			'repo_url_header'   => __( 'Repository URL', 'plugin-report' ),
 			'ajax_error'        => __( 'Error fetching plugin info.', 'plugin-report' ),
 			'cols_per_row'      => self::COLS_PER_ROW,
 		);
@@ -359,6 +363,14 @@ class Plugin_Report {
 						$report['file_path']   = $key;
 						$report['auto-update'] = in_array( $key, $auto_updates, true );
 
+						$repository_data = $this->get_repository_data( $key );
+						if ( $repository_data['url'] ) {
+							$report['repository_url'] = $repository_data['url'];
+						}
+						if ( $repository_data['external'] ) {
+							$report['external_repository'] = true;
+						}
+
 						// Change any whitespace to default space.
 						$report['local_info']['Name'] = preg_replace( '/\s+/u', ' ', $report['local_info']['Name'] );
 
@@ -382,10 +394,12 @@ class Plugin_Report {
 					),
 				);
 
-				// Check wordpress.org only if "Update URI" plugin header is not set or set to wordpress.org.
-				$parsed_repo_url = wp_parse_url( $report['local_info']['UpdateURI'] );
+				// Check wordpress.org only if no external repository was identified and
+				// "Update URI" is not set or points to wordpress.org.
+				$update_uri      = isset( $report['local_info']['UpdateURI'] ) ? $report['local_info']['UpdateURI'] : '';
+				$parsed_repo_url = wp_parse_url( $update_uri );
 				$repo_host       = isset( $parsed_repo_url['host'] ) ? $parsed_repo_url['host'] : null;
-				if ( empty( $repo_host ) || strtolower( $repo_host ) === 'w.org' || strtolower( $repo_host ) === 'wordpress.org' ) {
+				if ( empty( $report['external_repository'] ) && ( empty( $repo_host ) || strtolower( $repo_host ) === 'w.org' || strtolower( $repo_host ) === 'wordpress.org' ) ) {
 					$returned_object = plugins_api( 'plugin_information', $args );
 				}
 
@@ -401,8 +415,19 @@ class Plugin_Report {
 						// Store the error code and message in the report.
 						$report['repo_error_code']    = $returned_object->get_error_code();
 						$report['repo_error_message'] = $returned_object->get_error_message();
-						// Because the plugin is not found in the wordpress.org repo, check if it exists in SVN.
-						$report['exists_in_svn'] = $this->check_exists_in_svn( $slug );
+
+						// API 1.2 can provide structured closure data that the regular update check omits.
+						$closed_info    = false;
+						$closed_plugins = $this->get_closed_plugins();
+						if ( isset( $report['file_path'], $closed_plugins[ $report['file_path'] ] ) ) {
+							$closed_info = $closed_plugins[ $report['file_path'] ];
+						}
+						if ( $closed_info ) {
+							$report['closed_info'] = $closed_info;
+						} else {
+							// Fall back to the legacy SVN check if the API did not return usable closure data.
+							$report['exists_in_svn'] = $this->check_exists_in_svn( $slug );
+						}
 						// Cache for an extra long time when the plugin is not in the repo.
 						set_site_transient( $cache_key, $report, self::CACHE_LIFETIME_NOREPO );
 					}
@@ -416,6 +441,277 @@ class Plugin_Report {
 		} else {
 			return null;
 		}
+	}
+
+
+	/**
+	 * Find a useful public repository URL for an installed plugin.
+	 *
+	 * Update metadata has priority, followed by common Git Updater headers.
+	 * Query strings and fragments are removed so update credentials or license
+	 * data cannot leak into exports.
+	 *
+	 * @param string $plugin_file Plugin file relative to the plugins directory.
+	 *
+	 * @return array Repository URL and whether a provider header identified an external repository.
+	 */
+	private function get_repository_data( $plugin_file ) {
+		$data = array(
+			'url'      => false,
+			'external' => false,
+		);
+
+		$updates = get_site_transient( 'update_plugins' );
+		if ( is_object( $updates ) ) {
+			foreach ( array( 'response', 'no_update' ) as $bucket ) {
+				if ( ! isset( $updates->{$bucket} ) || ( ! is_array( $updates->{$bucket} ) && ! is_object( $updates->{$bucket} ) ) ) {
+					continue;
+				}
+
+				$items = (array) $updates->{$bucket};
+				if ( ! isset( $items[ $plugin_file ] ) ) {
+					continue;
+				}
+
+				$item = is_array( $items[ $plugin_file ] ) ? (object) $items[ $plugin_file ] : $items[ $plugin_file ];
+				if ( is_object( $item ) && isset( $item->url ) ) {
+					$data['url'] = $this->normalize_repository_url( $item->url );
+					if ( $data['url'] ) {
+						$update_host = wp_parse_url( $data['url'], PHP_URL_HOST );
+						if ( $update_host && 'w.org' !== strtolower( $update_host ) && 'wordpress.org' !== strtolower( $update_host ) ) {
+							$data['external'] = true;
+						}
+					}
+				}
+				if ( $data['url'] ) {
+					break;
+				}
+			}
+		}
+
+		$provider_headers = array(
+			'GitHubPluginURI'    => 'GitHub Plugin URI',
+			'GitLabPluginURI'    => 'GitLab Plugin URI',
+			'BitbucketPluginURI' => 'Bitbucket Plugin URI',
+			'GiteaPluginURI'     => 'Gitea Plugin URI',
+			'GistPluginURI'      => 'Gist Plugin URI',
+		);
+		$provider_hosts   = array(
+			'GitHubPluginURI'    => 'github.com',
+			'GitLabPluginURI'    => 'gitlab.com',
+			'BitbucketPluginURI' => 'bitbucket.org',
+		);
+		$plugin_path      = WP_PLUGIN_DIR . '/' . $plugin_file;
+
+		if ( 0 === validate_file( $plugin_file ) && is_file( $plugin_path ) ) {
+			$header_data = get_file_data( $plugin_path, $provider_headers, 'plugin' );
+			foreach ( array_keys( $provider_headers ) as $header_key ) {
+				if ( empty( $header_data[ $header_key ] ) ) {
+					continue;
+				}
+
+				$data['external'] = true;
+				$default_host     = isset( $provider_hosts[ $header_key ] ) ? $provider_hosts[ $header_key ] : false;
+				$header_url       = $this->normalize_repository_url( $header_data[ $header_key ], $default_host );
+				if ( ! $data['url'] && $header_url ) {
+					$data['url'] = $header_url;
+				}
+				break;
+			}
+		}
+
+		return $data;
+	}
+
+
+	/**
+	 * Validate and sanitize a possible repository URL.
+	 *
+	 * @param mixed        $url          Possible repository URL.
+	 * @param string|false $default_host Host used for supported owner/repository shorthand.
+	 *
+	 * @return string|false Sanitized public URL, or false if it is not usable.
+	 */
+	private function normalize_repository_url( $url, $default_host = false ) {
+		if ( ! is_string( $url ) ) {
+			return false;
+		}
+
+		$url = trim( $url );
+		if ( '' === $url ) {
+			return false;
+		}
+
+		if ( false !== $default_host && false === strpos( $url, '://' ) ) {
+			$repository_path = trim( $url, '/' );
+			if ( 1 !== preg_match( '#^[^/\s]+/[^/\s]+$#', $repository_path ) ) {
+				return false;
+			}
+			$url = 'https://' . $default_host . '/' . $repository_path;
+		}
+
+		$parts = wp_parse_url( $url );
+		if (
+			! is_array( $parts ) ||
+			! isset( $parts['scheme'], $parts['host'] ) ||
+			! in_array( strtolower( $parts['scheme'] ), array( 'http', 'https' ), true ) ||
+			empty( $parts['host'] ) ||
+			isset( $parts['user'] ) ||
+			isset( $parts['pass'] )
+		) {
+			return false;
+		}
+
+		$host = $parts['host'];
+		if ( false !== strpos( $host, ':' ) && '[' !== substr( $host, 0, 1 ) ) {
+			$host = '[' . $host . ']';
+		}
+
+		$normalized  = strtolower( $parts['scheme'] ) . '://' . $host;
+		$normalized .= isset( $parts['port'] ) ? ':' . absint( $parts['port'] ) : '';
+		$normalized .= isset( $parts['path'] ) ? $parts['path'] : '';
+
+		$normalized = esc_url_raw( $normalized, array( 'http', 'https' ) );
+		return $normalized ? $normalized : false;
+	}
+
+
+	/**
+	 * Get validated closure data from the Plugins Update Check API 1.2.
+	 *
+	 * If WordPress Core (or another plugin) already added the data to the regular
+	 * update transient, use that instead of making another request.
+	 *
+	 * @return array Validated closure data indexed by plugin file.
+	 */
+	private function get_closed_plugins() {
+		$current = get_site_transient( 'update_plugins' );
+		if ( is_object( $current ) && isset( $current->closed ) && ( is_array( $current->closed ) || is_object( $current->closed ) ) ) {
+			return $this->validate_closed_plugins( (array) $current->closed );
+		}
+
+		$cached = get_site_transient( self::CLOSED_CACHE_KEY );
+		if ( false !== $cached ) {
+			return is_array( $cached ) ? $cached : array();
+		}
+
+		global $wp_version;
+		$plugins      = get_plugins();
+		$active       = get_option( 'active_plugins', array() );
+		$translations = wp_get_installed_translations( 'plugins' );
+		$locales      = array_values( get_available_languages() );
+		$to_send      = compact( 'plugins', 'active' );
+		$options      = array(
+			'timeout'    => 3 + (int) ( count( $plugins ) / 10 ),
+			'body'       => array(
+				'plugins'      => wp_json_encode( $to_send ),
+				'translations' => wp_json_encode( $translations ),
+				'locale'       => wp_json_encode( $locales ),
+			),
+			'user-agent' => 'WordPress/' . $wp_version . '; ' . home_url( '/' ),
+		);
+
+		$response = wp_safe_remote_post( 'https://api.wordpress.org/plugins/update-check/1.2/', $options );
+		if ( is_wp_error( $response ) || 200 !== wp_remote_retrieve_response_code( $response ) ) {
+			set_site_transient( self::CLOSED_CACHE_KEY, array(), self::CACHE_LIFETIME );
+			return array();
+		}
+
+		$data = json_decode( wp_remote_retrieve_body( $response ) );
+		if ( ! is_object( $data ) || ! isset( $data->closed ) || ( ! is_array( $data->closed ) && ! is_object( $data->closed ) ) ) {
+			set_site_transient( self::CLOSED_CACHE_KEY, array(), self::CACHE_LIFETIME );
+			return array();
+		}
+
+		$closed_plugins = $this->validate_closed_plugins( (array) $data->closed );
+		set_site_transient( self::CLOSED_CACHE_KEY, $closed_plugins, self::CACHE_LIFETIME );
+		return $closed_plugins;
+	}
+
+
+	/**
+	 * Validate and normalize closed plugin entries from API 1.2.
+	 *
+	 * @param array $closed_plugins Untrusted closure data, indexed by plugin file.
+	 *
+	 * @return array Valid closure data indexed by plugin file.
+	 */
+	private function validate_closed_plugins( $closed_plugins ) {
+		$validated = array();
+
+		foreach ( $closed_plugins as $plugin_file => $closed_plugin ) {
+			if ( is_array( $closed_plugin ) ) {
+				$closed_plugin = (object) $closed_plugin;
+			}
+
+			if (
+				! is_string( $plugin_file ) ||
+				! is_object( $closed_plugin ) ||
+				! isset( $closed_plugin->id, $closed_plugin->slug, $closed_plugin->plugin, $closed_plugin->url, $closed_plugin->closed_on, $closed_plugin->closed_reason ) ||
+				! is_string( $closed_plugin->id ) ||
+				! is_string( $closed_plugin->slug ) ||
+				! is_string( $closed_plugin->plugin ) ||
+				! is_string( $closed_plugin->url ) ||
+				! is_string( $closed_plugin->closed_on ) ||
+				! is_string( $closed_plugin->closed_reason ) ||
+				$plugin_file !== $closed_plugin->plugin ||
+				$closed_plugin->slug !== sanitize_title( $closed_plugin->slug ) ||
+				'w.org/plugins/' . $closed_plugin->slug !== $closed_plugin->id ||
+				1 !== preg_match( '/^\d{4}-\d{2}-\d{2}$/', $closed_plugin->closed_on ) ||
+				1 !== preg_match( '/^[a-z0-9-]+$/', $closed_plugin->closed_reason ) ||
+				! $this->is_valid_wordpress_org_plugin_url( $closed_plugin->url, $closed_plugin->slug )
+			) {
+				continue;
+			}
+
+			$validated[ $plugin_file ] = array(
+				'slug'          => $closed_plugin->slug,
+				'url'           => $closed_plugin->url,
+				'closed_on'     => $closed_plugin->closed_on,
+				'closed_reason' => $closed_plugin->closed_reason,
+			);
+		}
+
+		return $validated;
+	}
+
+
+	/**
+	 * Check that an API-provided URL is the expected WordPress.org plugin URL.
+	 *
+	 * @param string $url  Plugin URL.
+	 * @param string $slug Plugin slug.
+	 *
+	 * @return boolean Whether the URL is valid for the plugin.
+	 */
+	private function is_valid_wordpress_org_plugin_url( $url, $slug ) {
+		$parts = wp_parse_url( $url );
+		return is_array( $parts ) &&
+			isset( $parts['scheme'], $parts['host'], $parts['path'] ) &&
+			'https' === strtolower( $parts['scheme'] ) &&
+			'wordpress.org' === strtolower( $parts['host'] ) &&
+			'/plugins/' . $slug . '/' === $parts['path'];
+	}
+
+
+	/**
+	 * Get a readable label for a known plugin closure reason.
+	 *
+	 * @param string $reason Closure reason code from WordPress.org.
+	 *
+	 * @return string|false Translated reason label, or false for unknown values.
+	 */
+	private function get_closed_plugin_reason_text( $reason ) {
+		$reasons = array(
+			'security-issue'                => _x( 'Security issue', 'Plugin closure reason', 'plugin-report' ),
+			'author-request'                => _x( 'Author request', 'Plugin closure reason', 'plugin-report' ),
+			'guideline-violation'           => _x( 'Guideline violation', 'Plugin closure reason', 'plugin-report' ),
+			'licensing-trademark-violation' => _x( 'Licensing/trademark violation', 'Plugin closure reason', 'plugin-report' ),
+			'merged-into-core'              => _x( 'Merged into WordPress core', 'Plugin closure reason', 'plugin-report' ),
+			'unused'                        => _x( 'Unused plugin', 'Plugin closure reason', 'plugin-report' ),
+		);
+
+		return isset( $reasons[ $reason ] ) ? $reasons[ $reason ] : false;
 	}
 
 
@@ -479,7 +775,15 @@ class Plugin_Report {
 			}
 
 			// Repository.
-			if ( isset( $report['local_info']['UpdateURI'] ) ) {
+			if ( ! empty( $report['external_repository'] ) ) {
+				if ( ! empty( $report['repository_url'] ) ) {
+					$repository_host = wp_parse_url( $report['repository_url'], PHP_URL_HOST );
+					$repository_link = '<a href="' . esc_url( $report['repository_url'] ) . '">' . esc_html( $repository_host ) . '</a>';
+					$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . $repository_link . '</td>';
+				} else {
+					$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . esc_html__( 'External repository', 'plugin-report' ) . '</td>';
+				}
+			} elseif ( isset( $report['local_info']['UpdateURI'] ) ) {
 				// Parse the UpdateURI's value to get the host.
 				$parsed_repo_url = wp_parse_url( $report['local_info']['UpdateURI'] );
 				// If the URI is valid, extract the host, otherwise we'll use the header value.
@@ -489,18 +793,33 @@ class Plugin_Report {
 					// Plugin should be available on wp.org, check if we got a 'not found' error.
 					if ( isset( $report['repo_error_code'] ) && 'plugins_api_failed' === $report['repo_error_code'] ) {
 						// Plugin is not available in the wp.org repo.
-						if ( isset( $report['exists_in_svn'] ) && true === $report['exists_in_svn'] ) {
+						if ( ! empty( $report['closed_info']['url'] ) ) {
+							$repo_link = '<a href="' . esc_url( $report['closed_info']['url'] ) . '">wordpress.org</a>';
+							$html .= '<td class="' . esc_attr( self::CSS_CLASS_HIGH ) . '">' . $repo_link . ', ' . esc_html__( 'plugin closed', 'plugin-report' );
+							$reason_text = isset( $report['closed_info']['closed_reason'] ) ? $this->get_closed_plugin_reason_text( $report['closed_info']['closed_reason'] ) : false;
+							if ( $reason_text ) {
+								/* translators: %s: Public reason why the plugin was closed on WordPress.org. */
+								$html .= ' <span class="pr-additional-info">(' . sprintf( esc_html__( 'Reason: %s', 'plugin-report' ), esc_html( $reason_text ) ) . ')</span>';
+							}
+							$html .= '</td>';
+						} elseif ( isset( $report['exists_in_svn'] ) && true === $report['exists_in_svn'] ) {
 							$html .= '<td class="' . esc_attr( self::CSS_CLASS_HIGH ) . '">' . esc_html__( 'wordpress.org, plugin closed', 'plugin-report' ) . '</td>';
 						} else {
 							$html .= '<td class="' . esc_attr( self::CSS_CLASS_HIGH ) . '">' . esc_html__( 'wordpress.org, plugin not found', 'plugin-report' ) . '</td>';
 						}
 					} else {
 						// Plugin is available on wp.org.
-						$html .= '<td class="' . esc_attr( self::CSS_CLASS_LOW ) . '">wordpress.org</td>';
+						$repo_link = '<a href="' . esc_url( 'https://wordpress.org/plugins/' . rawurlencode( $report['slug'] ) . '/' ) . '">wordpress.org</a>';
+						$html .= '<td class="' . esc_attr( self::CSS_CLASS_LOW ) . '">' . $repo_link . '</td>';
 					}
 				} elseif ( $parsed_repo_url && isset( $parsed_repo_url['host'] ) ) {
 					// Update URI is a valid URL, display the host.
-					$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . esc_html( $repo_host ) . '</td>';
+					if ( ! empty( $report['repository_url'] ) ) {
+						$repository_link = '<a href="' . esc_url( $report['repository_url'] ) . '">' . esc_html( $repo_host ) . '</a>';
+						$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . $repository_link . '</td>';
+					} else {
+						$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . esc_html( $repo_host ) . '</td>';
+					}
 				} else {
 					// Some other value (like 'false'), so assume updates are disabled.
 					$html .= '<td class="' . esc_attr( self::CSS_CLASS_MED ) . '">' . esc_html__( 'Updates disabled', 'plugin-report' ) . '</td>';
@@ -820,7 +1139,7 @@ class Plugin_Report {
 	 */
 	private function create_cache_key( $slug ) {
 		// Create a hash for the plugin slug.
-		$slug_hash = hash( 'sha256', $slug );
+		$slug_hash = hash( 'sha256', self::CACHE_SCHEMA_VERSION . '|' . $slug );
 		// Prefix and limit the string to 40 characters to avoid issues with long keys.
 		$cache_key = 'rtpr_' . substr( $slug_hash, 0, 35 );
 		// Return the key.
@@ -832,6 +1151,8 @@ class Plugin_Report {
 	 * Clear all cached plugin info
 	 */
 	private function clear_cache() {
+		delete_site_transient( self::CLOSED_CACHE_KEY );
+
 		// Request a list of all plugins.
 		$plugins = get_plugins();
 		// Loop through the plugins array, and delete cache items.
@@ -862,6 +1183,8 @@ class Plugin_Report {
 	public function upgrade_delete_cache_items( $upgrader, $data ) {
 		// Check if plugins have been upgraded by WP.
 		if ( isset( $data['plugins'] ) && is_array( $data['plugins'] ) ) {
+			delete_site_transient( self::CLOSED_CACHE_KEY );
+
 			$plugins = get_plugins();
 			// Loop through the plugins, and delete the associated cache items.
 			foreach ( $data['plugins'] as $key => $value ) {
